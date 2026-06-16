@@ -1049,29 +1049,57 @@ def preprocess_video(materials: List[MaterialInfo], clip_duration=4):
                 logger.info(f"processing image: {material_source_path}")
                 # 探测尺寸时已经打开过一次素材，这里先释放探测句柄，再重新创建用于导出的图片 clip。
                 close_clip(clip)
-                # Create an image clip and set its duration to 3 seconds
+                # Create an image clip and set its duration
                 clip = (
                     ImageClip(material_source_path)
                     .with_duration(clip_duration)
                     .with_position("center")
                 )
-                # Apply a zoom effect using the resize method.
-                # A lambda function is used to make the zoom effect dynamic over time.
-                # The zoom effect starts from the original size and gradually scales up to 120%.
-                # t represents the current time, and clip.duration is the total duration of the clip (3 seconds).
-                # Note: 1 represents 100% size, so 1.2 represents 120% size.
-                zoom_clip = clip.resized(
-                    lambda t: 1 + (clip_duration * 0.03) * (t / clip.duration)
+
+                # Apply a smooth zoom effect by pre-scaling the image to the max
+                # zoom size, then cropping inward over time. This avoids per-frame
+                # resampling which causes visible jitter/flicker.
+                clip_w, clip_h = clip.size
+                max_zoom = 1 + (clip_duration * 0.03)  # same zoom range as before
+
+                # Pre-scale image to max zoom size (only once, no per-frame resample)
+                scaled_w = int(clip_w * max_zoom)
+                scaled_h = int(clip_h * max_zoom)
+                scaled_clip = clip.resized(new_size=(scaled_w, scaled_h))
+
+                # Crop from larger to smaller over time (smooth zoom-in, no jitter)
+                def make_crop(t, dur=clip_duration, sw=scaled_w, sh=scaled_h,
+                              ow=clip_w, oh=clip_h, mz=max_zoom):
+                    # progress goes from 0 to 1
+                    progress = t / dur if dur > 0 else 0
+                    # current zoom goes from 1.0 to max_zoom
+                    current_zoom = 1 + (mz - 1) * progress
+                    # crop size shrinks as zoom increases
+                    crop_w = int(sw / current_zoom)
+                    crop_h = int(sh / current_zoom)
+                    # center the crop
+                    x1 = (sw - crop_w) // 2
+                    y1 = (sh - crop_h) // 2
+                    return x1, y1, x1 + crop_w, y1 + crop_h
+
+                zoom_clip = scaled_clip.cropped(
+                    x1=lambda t: make_crop(t)[0],
+                    y1=lambda t: make_crop(t)[1],
+                    x2=lambda t: make_crop(t)[2],
+                    y2=lambda t: make_crop(t)[3],
                 )
 
-                # Optionally, create a composite video clip containing the zoomed clip.
-                # This is useful when you want to add other elements to the video.
+                # Resize back to original dimensions for consistent output
+                zoom_clip = zoom_clip.resized(new_size=(clip_w, clip_h))
+
+                # Create composite and export at 60fps for smoother motion
                 final_clip = CompositeVideoClip([zoom_clip])
 
                 # Output the video to a file.
                 video_file = f"{material_source_path}.mp4"
-                final_clip.write_videofile(video_file, fps=30, logger=None)
+                final_clip.write_videofile(video_file, fps=60, logger=None)
                 close_clip(clip)
+                close_clip(scaled_clip)
                 close_clip(final_clip)
                 material.url = video_file
                 logger.success(f"image processed: {video_file}")
